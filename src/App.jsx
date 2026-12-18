@@ -162,9 +162,21 @@ function SchoolLogoPlaceholder({ logoUrl, size = 'md' }) {
 // ============================================================================
 // KONFIGURASI FIREBASE & UTILITAS PENYIMPANAN PERMANEN
 // ============================================================================
-const firebaseConfig =
-  typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
-const appId = typeof __app_id !== 'undefined' ? __app_id : 'siabsen-sma-semarang-default';
+const envConfig = {
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+  appId: import.meta.env.VITE_FIREBASE_APP_ID
+};
+
+const firebaseConfig = envConfig.apiKey
+  ? envConfig
+  : typeof __firebase_config !== 'undefined'
+    ? JSON.parse(__firebase_config)
+    : null;
+const appId = 'siabsen-sma-semarang-default';
 
 let firebaseApp = null;
 let auth = null;
