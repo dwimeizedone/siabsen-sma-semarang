@@ -1042,6 +1042,18 @@ function buildWhatsAppRecapText({
 // ============================================================================
 // TAB 1: ABSEN (FORMULIR CEPAT SMARTPHONE, KEPERLUAN BERTINGKAT, DRAFT LOKAL)
 // ============================================================================
+// Urutan daftar untuk kategori selain mata pelajaran
+function sortStudentsForAttendance(list, mode) {
+  const compare = (a, b) => a.localeCompare(b, 'id', { numeric: true, sensitivity: 'base' });
+  const genderRank = (s) => (s.gender === 'P' ? 1 : 0);
+  return [...list].sort(
+    (a, b) =>
+      (mode === 'gender' ? genderRank(a) - genderRank(b) : 0) ||
+      compare(a.className, b.className) ||
+      compare(a.name, b.name)
+  );
+}
+
 function TabAbsen({ dbState, currentUser, deviceId, updateDatabase, showToast }) {
   const activeTeachers = useMemo(
     () => dbState.teachers.filter((t) => t.active),
@@ -1071,6 +1083,12 @@ function TabAbsen({ dbState, currentUser, deviceId, updateDatabase, showToast })
   const [showSubjectDropdown, setShowSubjectDropdown] = useState(false);
 
   const isSubjectCategory = category === 'Absen mata pelajaran';
+
+  // Pilihan urutan daftar ('class' | 'gender'), diingat di perangkat ini
+  const [sortMode, setSortMode] = useState(() => localStorage.getItem('siabsen_sort_mode') || 'class');
+  useEffect(() => {
+    localStorage.setItem('siabsen_sort_mode', sortMode);
+  }, [sortMode]);
 
   // Pulihkan draft lokal saat pertama kali dimuat
   useEffect(() => {
@@ -1132,14 +1150,11 @@ function TabAbsen({ dbState, currentUser, deviceId, updateDatabase, showToast })
         .filter((s) => s.classId === classId && s.active)
         .map((s) => ({ ...s, className: classMap.get(s.classId) || '-' }));
     }
-    return dbState.students
+    const allStudents = dbState.students
       .filter((s) => s.active && classMap.has(s.classId))
-      .map((s) => ({ ...s, className: classMap.get(s.classId) || '-' }))
-      .sort((a, b) => {
-        if (a.className !== b.className) return a.className.localeCompare(b.className);
-        return a.name.localeCompare(b.name);
-      });
-  }, [dbState.students, activeClasses, isSubjectCategory, classId]);
+      .map((s) => ({ ...s, className: classMap.get(s.classId) || '-' }));
+    return sortStudentsForAttendance(allStudents, sortMode);
+  }, [dbState.students, activeClasses, isSubjectCategory, classId, sortMode]);
 
   // Gabungkan daftar siswa dengan status di form
   const currentRecords = useMemo(() => {
@@ -1151,6 +1166,7 @@ function TabAbsen({ dbState, currentUser, deviceId, updateDatabase, showToast })
         classId: stu.classId,
         classNameSnapshot: stu.className,
         nis: stu.nis,
+        gender: stu.gender,
         status: entry.status || 'U',
         note: entry.note || ''
       };
@@ -1721,6 +1737,30 @@ function TabAbsen({ dbState, currentUser, deviceId, updateDatabase, showToast })
           </div>
         </div>
 
+        {/* Pilihan urutan: semua kategori selain mata pelajaran */}
+        {!isSubjectCategory && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {[
+              { id: 'class', label: 'Absen Sesuai Kelas' },
+              { id: 'gender', label: 'Absen Sesuai Jenis Kelamin' }
+            ].map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                aria-pressed={sortMode === opt.id}
+                onClick={() => setSortMode(opt.id)}
+                className={`px-4 py-3 rounded-xl border text-xs sm:text-sm font-bold transition ${
+                  sortMode === opt.id
+                    ? 'bg-[#0F294A] text-white border-[#0F294A] shadow-md ring-2 ring-amber-400/50'
+                    : 'bg-slate-50 dark:bg-slate-800/70 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        )}
+
         {/* Daftar Siswa */}
         {isSubjectCategory && !classId ? (
           <div className="py-12 text-center border-2 border-dashed border-slate-200 dark:border-slate-800 rounded-2xl">
@@ -1736,8 +1776,15 @@ function TabAbsen({ dbState, currentUser, deviceId, updateDatabase, showToast })
         ) : (
           <div className="divide-y divide-slate-100 dark:divide-slate-800">
             {currentRecords.map((stu, idx) => (
+              <React.Fragment key={stu.studentId}>
+              {!isSubjectCategory &&
+                sortMode === 'gender' &&
+                (idx === 0 || (currentRecords[idx - 1].gender === 'P') !== (stu.gender === 'P')) && (
+                  <div className="py-2 text-xs font-extrabold uppercase tracking-wider text-slate-500">
+                    {stu.gender === 'P' ? 'Perempuan' : 'Laki-laki'}
+                  </div>
+                )}
               <div
-                key={stu.studentId}
                 className="py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
               >
                 {/* Nama & NIS Siswa */}
@@ -1843,6 +1890,7 @@ function TabAbsen({ dbState, currentUser, deviceId, updateDatabase, showToast })
                   />
                 </div>
               </div>
+              </React.Fragment>
             ))}
           </div>
         )}
