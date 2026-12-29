@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   CheckCircle2,
   ClipboardCheck,
@@ -56,7 +56,11 @@ import {
   setDoc,
   getDoc,
   onSnapshot,
-  writeBatch
+  writeBatch,
+  query,
+  where,
+  getDocs,
+  limit
 } from 'firebase/firestore';
 
 // ============================================================================
@@ -162,21 +166,9 @@ function SchoolLogoPlaceholder({ logoUrl, size = 'md' }) {
 // ============================================================================
 // KONFIGURASI FIREBASE & UTILITAS PENYIMPANAN PERMANEN
 // ============================================================================
-const envConfig = {
-  apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
-  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
-  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
-  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
-  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
-  appId: import.meta.env.VITE_FIREBASE_APP_ID
-};
-
-const firebaseConfig = envConfig.apiKey
-  ? envConfig
-  : typeof __firebase_config !== 'undefined'
-    ? JSON.parse(__firebase_config)
-    : null;
-const appId = 'siabsen-sma-semarang-default';
+const firebaseConfig =
+  typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'siabsen-sma-semarang-default';
 
 let firebaseApp = null;
 let auth = null;
@@ -258,6 +250,32 @@ function getTodayWIB() {
 
 function getCurrentMonthWIB() {
   return getTodayWIB().slice(0, 7);
+}
+
+// ---------------------------------------------------------------------------
+// Jendela riwayat: hanya sesi terbaru yang dimuat otomatis agar aplikasi ringan
+// dan pemakaian kuota baca Firestore tetap kecil. Data lama tetap tersimpan di
+// cloud dan dimuat hanya saat diminta (Riwayat "Muat lebih lama" / Rekap bulan lama).
+// ---------------------------------------------------------------------------
+const HISTORY_WINDOW_DAYS = 7;
+
+function shiftISODate(iso, deltaDays) {
+  const [y, m, d] = iso.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  dt.setUTCDate(dt.getUTCDate() + deltaDays);
+  return dt.toISOString().slice(0, 10);
+}
+
+// Tanggal paling awal (YYYY-MM-DD, WIB) yang termasuk jendela otomatis
+function getWindowStartISO() {
+  return shiftISODate(getTodayWIB(), -HISTORY_WINDOW_DAYS);
+}
+
+// Salinan state untuk penyimpanan lokal: hanya memuat sesi dalam jendela
+function pruneSessionsForLocal(state) {
+  if (!state || !Array.isArray(state.sessions)) return state;
+  const start = getWindowStartISO();
+  return { ...state, sessions: state.sessions.filter((s) => (s.date || '') >= start) };
 }
 
 function formatTanggalIndonesia(dateStr) {
@@ -1042,18 +1060,6 @@ function buildWhatsAppRecapText({
 // ============================================================================
 // TAB 1: ABSEN (FORMULIR CEPAT SMARTPHONE, KEPERLUAN BERTINGKAT, DRAFT LOKAL)
 // ============================================================================
-// Urutan daftar untuk kategori selain mata pelajaran
-function sortStudentsForAttendance(list, mode) {
-  const compare = (a, b) => a.localeCompare(b, 'id', { numeric: true, sensitivity: 'base' });
-  const genderRank = (s) => (s.gender === 'P' ? 1 : 0);
-  return [...list].sort(
-    (a, b) =>
-      (mode === 'gender' ? genderRank(a) - genderRank(b) : 0) ||
-      compare(a.className, b.className) ||
-      compare(a.name, b.name)
-  );
-}
-
 function TabAbsen({ dbState, currentUser, deviceId, updateDatabase, showToast }) {
   const activeTeachers = useMemo(
     () => dbState.teachers.filter((t) => t.active),
@@ -1072,6 +1078,10 @@ function TabAbsen({ dbState, currentUser, deviceId, updateDatabase, showToast })
   const [subOption, setSubOption] = useState('Solat');
   const [customDetail, setCustomDetail] = useState('');
   const [subjectText, setSubjectText] = useState('');
+  // Urutan daftar siswa untuk kategori selain mata pelajaran: 'class' (per kelas) | 'gender' (laki-laki dulu, lalu perempuan)
+  const [orderMode, setOrderMode] = useState(() =>
+    localStorage.getItem('siabsen_order_mode') === 'gender' ? 'gender' : 'class'
+  );
   const [studentStatuses, setStudentStatuses] = useState({}); // { studentId: { status: 'H'|'S'|'I'|'A'|'U', note: '' } }
 
   // State validasi & modal
@@ -1083,12 +1093,6 @@ function TabAbsen({ dbState, currentUser, deviceId, updateDatabase, showToast })
   const [showSubjectDropdown, setShowSubjectDropdown] = useState(false);
 
   const isSubjectCategory = category === 'Absen mata pelajaran';
-
-  // Pilihan urutan daftar ('class' | 'gender'), diingat di perangkat ini
-  const [sortMode, setSortMode] = useState(() => localStorage.getItem('siabsen_sort_mode') || 'class');
-  useEffect(() => {
-    localStorage.setItem('siabsen_sort_mode', sortMode);
-  }, [sortMode]);
 
   // Pulihkan draft lokal saat pertama kali dimuat
   useEffect(() => {
@@ -1103,6 +1107,7 @@ function TabAbsen({ dbState, currentUser, deviceId, updateDatabase, showToast })
         if (parsed.subOption) setSubOption(parsed.subOption);
         if (parsed.customDetail) setCustomDetail(parsed.customDetail);
         if (parsed.subjectText) setSubjectText(parsed.subjectText);
+        if (parsed.orderMode === 'gender' || parsed.orderMode === 'class') setOrderMode(parsed.orderMode);
         if (parsed.studentStatuses) setStudentStatuses(parsed.studentStatuses);
         setDraftSavedAt(parsed.savedAt || null);
       } catch {
@@ -1110,6 +1115,11 @@ function TabAbsen({ dbState, currentUser, deviceId, updateDatabase, showToast })
       }
     }
   }, []);
+
+  // Simpan pilihan urutan daftar siswa ke perangkat
+  useEffect(() => {
+    localStorage.setItem('siabsen_order_mode', orderMode);
+  }, [orderMode]);
 
   // Simpan pilihan pengabsen terakhir ke perangkat
   useEffect(() => {
@@ -1134,12 +1144,13 @@ function TabAbsen({ dbState, currentUser, deviceId, updateDatabase, showToast })
       subOption,
       customDetail,
       subjectText,
+      orderMode,
       studentStatuses,
       savedAt: nowStr
     };
     localStorage.setItem('siabsen_sma_draft_v1', JSON.stringify(draftPayload));
     setDraftSavedAt(nowStr);
-  }, [date, classId, teacherId, category, subOption, customDetail, subjectText, studentStatuses]);
+  }, [date, classId, teacherId, category, subOption, customDetail, subjectText, orderMode, studentStatuses]);
 
   // Daftar siswa aktif: per kelas jika Absen mata pelajaran, atau seluruh kelas SMA jika kategori lainnya
   const classStudents = useMemo(() => {
@@ -1150,11 +1161,25 @@ function TabAbsen({ dbState, currentUser, deviceId, updateDatabase, showToast })
         .filter((s) => s.classId === classId && s.active)
         .map((s) => ({ ...s, className: classMap.get(s.classId) || '-' }));
     }
-    const allStudents = dbState.students
+    const base = dbState.students
       .filter((s) => s.active && classMap.has(s.classId))
       .map((s) => ({ ...s, className: classMap.get(s.classId) || '-' }));
-    return sortStudentsForAttendance(allStudents, sortMode);
-  }, [dbState.students, activeClasses, isSubjectCategory, classId, sortMode]);
+
+    // Urutan kelas: X-1, X-2, ..., X-10, XI-1, ..., XII-1 (angka dibaca sebagai angka)
+    const classRank = new Map(
+      [...new Set(base.map((s) => s.className))]
+        .sort((a, b) => a.localeCompare(b, 'id', { numeric: true }))
+        .map((name, i) => [name, i])
+    );
+    const byClass = (a, b) => classRank.get(a.className) - classRank.get(b.className);
+
+    // Array.sort bersifat stabil: siswa dalam kelas yang sama tetap mengikuti urutan data (urutan Excel)
+    if (orderMode === 'gender') {
+      const genderRank = (g) => (g === 'P' ? 1 : 0); // Laki-laki dulu, lalu perempuan
+      return base.sort((a, b) => genderRank(a.gender) - genderRank(b.gender) || byClass(a, b));
+    }
+    return base.sort(byClass);
+  }, [dbState.students, activeClasses, isSubjectCategory, classId, orderMode]);
 
   // Gabungkan daftar siswa dengan status di form
   const currentRecords = useMemo(() => {
@@ -1566,6 +1591,49 @@ function TabAbsen({ dbState, currentUser, deviceId, updateDatabase, showToast })
             })}
           </div>
 
+          {/* Urutan daftar siswa (hanya untuk kategori selain mata pelajaran) */}
+          {!isSubjectCategory && (
+            <div className="p-4 rounded-xl bg-blue-50/60 dark:bg-slate-800/70 border border-blue-100 dark:border-slate-700 space-y-3">
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-200">
+                Urutan Daftar Siswa:
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {[
+                  {
+                    id: 'class',
+                    title: 'Absen sesuai kelas',
+                    desc: 'Per kelas, siswa mengikuti urutan daftar Excel'
+                  },
+                  {
+                    id: 'gender',
+                    title: 'Absen sesuai jenis kelamin',
+                    desc: 'Laki-laki semua kelas dahulu, lalu perempuan semua kelas'
+                  }
+                ].map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setOrderMode(opt.id)}
+                    className={`p-3 rounded-xl border text-left transition ${
+                      orderMode === opt.id
+                        ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
+                        : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:border-blue-400'
+                    }`}
+                  >
+                    <div className="text-xs font-bold">{opt.title}</div>
+                    <div
+                      className={`text-[11px] mt-0.5 ${
+                        orderMode === opt.id ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      {opt.desc}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Sub-opsi Dinamis sesuai Kategori */}
           {category === 'Pembiasaan' && (
             <div className="p-4 rounded-xl bg-blue-50/60 dark:bg-slate-800/70 border border-blue-100 dark:border-slate-700 space-y-3">
@@ -1737,30 +1805,6 @@ function TabAbsen({ dbState, currentUser, deviceId, updateDatabase, showToast })
           </div>
         </div>
 
-        {/* Pilihan urutan: semua kategori selain mata pelajaran */}
-        {!isSubjectCategory && (
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            {[
-              { id: 'class', label: 'Absen Sesuai Kelas' },
-              { id: 'gender', label: 'Absen Sesuai Jenis Kelamin' }
-            ].map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                aria-pressed={sortMode === opt.id}
-                onClick={() => setSortMode(opt.id)}
-                className={`px-4 py-3 rounded-xl border text-xs sm:text-sm font-bold transition ${
-                  sortMode === opt.id
-                    ? 'bg-[#0F294A] text-white border-[#0F294A] shadow-md ring-2 ring-amber-400/50'
-                    : 'bg-slate-50 dark:bg-slate-800/70 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-        )}
-
         {/* Daftar Siswa */}
         {isSubjectCategory && !classId ? (
           <div className="py-12 text-center border-2 border-dashed border-slate-200 dark:border-slate-800 rounded-2xl">
@@ -1776,15 +1820,8 @@ function TabAbsen({ dbState, currentUser, deviceId, updateDatabase, showToast })
         ) : (
           <div className="divide-y divide-slate-100 dark:divide-slate-800">
             {currentRecords.map((stu, idx) => (
-              <React.Fragment key={stu.studentId}>
-              {!isSubjectCategory &&
-                sortMode === 'gender' &&
-                (idx === 0 || (currentRecords[idx - 1].gender === 'P') !== (stu.gender === 'P')) && (
-                  <div className="py-2 text-xs font-extrabold uppercase tracking-wider text-slate-500">
-                    {stu.gender === 'P' ? 'Perempuan' : 'Laki-laki'}
-                  </div>
-                )}
               <div
+                key={stu.studentId}
                 className="py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
               >
                 {/* Nama & NIS Siswa */}
@@ -1800,6 +1837,17 @@ function TabAbsen({ dbState, currentUser, deviceId, updateDatabase, showToast })
                       {!isSubjectCategory && (
                         <span className="px-2 py-0.5 rounded-md text-[10px] font-extrabold bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300">
                           {stu.classNameSnapshot}
+                        </span>
+                      )}
+                      {!isSubjectCategory && stu.gender && (
+                        <span
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold ${
+                            stu.gender === 'P'
+                              ? 'bg-pink-100 text-pink-800 dark:bg-pink-950 dark:text-pink-300'
+                              : 'bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300'
+                          }`}
+                        >
+                          {stu.gender === 'P' ? 'P' : 'L'}
                         </span>
                       )}
                     </div>
@@ -1890,7 +1938,6 @@ function TabAbsen({ dbState, currentUser, deviceId, updateDatabase, showToast })
                   />
                 </div>
               </div>
-              </React.Fragment>
             ))}
           </div>
         )}
@@ -2054,7 +2101,7 @@ function TabAbsen({ dbState, currentUser, deviceId, updateDatabase, showToast })
 // ============================================================================
 // TAB 2: RIWAYAT (300 TERBARU, PENCARIAN, UBAH SESUAI C.1, HAPUS 2 LANGKAH)
 // ============================================================================
-function TabRiwayat({ dbState, currentUser, deviceId, updateDatabase, showToast }) {
+function TabRiwayat({ dbState, currentUser, deviceId, updateDatabase, showToast, loadSessionsRange }) {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedSession, setSelectedSession] = useState(null);
   const [isEditing, setIsEditing] = useState(false);
@@ -2066,14 +2113,40 @@ function TabRiwayat({ dbState, currentUser, deviceId, updateDatabase, showToast 
   const [deleteStep, setDeleteStep] = useState(0); // 0: tertutup, 1: dialog pertama, 2: ketik HAPUS
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
 
-  // Ambil 300 sesi terbaru (diurutkan berdasarkan tanggal & waktu simpan terbaru)
+  // Riwayat menampilkan sesi dalam jendela terbaru (14 hari + tambahan yang dimuat pengguna)
+  const [extraDays, setExtraDays] = useState(0);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(100);
+  const windowStartISO = shiftISODate(getWindowStartISO(), -extraDays);
+
   const latestSessions = useMemo(() => {
-    const sorted = [...dbState.sessions].sort((a, b) => {
-      if (a.date !== b.date) return b.date.localeCompare(a.date);
-      return (b.createdAt || '').localeCompare(a.createdAt || '');
-    });
-    return sorted.slice(0, 300);
-  }, [dbState.sessions]);
+    const sorted = dbState.sessions
+      .filter((s) => (s.date || '') >= windowStartISO)
+      .sort((a, b) => {
+        if (a.date !== b.date) return b.date.localeCompare(a.date);
+        return (b.createdAt || '').localeCompare(a.createdAt || '');
+      });
+    return sorted;
+  }, [dbState.sessions, windowStartISO]);
+
+  const handleLoadOlder = async () => {
+    setLoadingOlder(true);
+    const currentStart = windowStartISO;
+    const newStart = shiftISODate(currentStart, -30);
+    const result = await loadSessionsRange(newStart, shiftISODate(currentStart, -1));
+    setLoadingOlder(false);
+    if (result.ok) {
+      setExtraDays((d) => d + 30);
+      showToast(
+        result.count > 0
+          ? `${result.count} sesi lama berhasil dimuat.`
+          : 'Tidak ada sesi lain pada 30 hari sebelumnya.',
+        'success'
+      );
+    } else {
+      showToast('Gagal memuat riwayat lama. Periksa koneksi lalu coba lagi.', 'error');
+    }
+  };
 
   const filteredSessions = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -2205,7 +2278,7 @@ function TabRiwayat({ dbState, currentUser, deviceId, updateDatabase, showToast 
               Riwayat Absensi Bersama
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Menampilkan hingga 300 sesi absensi terbaru seluruh kelas SMA.
+              Menampilkan sesi absensi sejak {formatTanggalIndonesia(windowStartISO)} (seluruh kelas SMA).
             </p>
           </div>
           <span className="px-3 py-1 rounded-full text-xs font-bold bg-blue-50 dark:bg-blue-950 text-blue-700 dark:text-blue-300">
@@ -2235,7 +2308,7 @@ function TabRiwayat({ dbState, currentUser, deviceId, updateDatabase, showToast 
         </div>
       ) : (
         <div className="space-y-3">
-          {filteredSessions.map((ses) => {
+          {filteredSessions.slice(0, visibleCount).map((ses) => {
             const cH = ses.records.filter((r) => r.status === 'H').length;
             const cS = ses.records.filter((r) => r.status === 'S').length;
             const cI = ses.records.filter((r) => r.status === 'I').length;
@@ -2290,6 +2363,25 @@ function TabRiwayat({ dbState, currentUser, deviceId, updateDatabase, showToast 
           })}
         </div>
       )}
+
+      {/* Kontrol jumlah tampilan & riwayat lama */}
+      {filteredSessions.length > visibleCount && (
+        <button
+          type="button"
+          onClick={() => setVisibleCount((c) => c + 100)}
+          className="w-full py-3 rounded-xl border border-slate-300 dark:border-slate-700 text-xs sm:text-sm font-bold hover:bg-slate-50 dark:hover:bg-slate-800 transition"
+        >
+          Tampilkan 100 sesi lagi ({filteredSessions.length - visibleCount} tersisa)
+        </button>
+      )}
+      <button
+        type="button"
+        onClick={handleLoadOlder}
+        disabled={loadingOlder}
+        className="w-full py-3 rounded-xl bg-blue-50 dark:bg-slate-800 text-blue-700 dark:text-blue-300 text-xs sm:text-sm font-bold hover:bg-blue-100 dark:hover:bg-slate-700 disabled:opacity-60 transition"
+      >
+        {loadingOlder ? 'Memuat riwayat lama...' : 'Muat riwayat 30 hari lebih lama'}
+      </button>
 
       {/* MODAL DETAIL, EDIT, SALIN REKAP, & HAPUS DUA LANGKAH */}
       {selectedSession && (
@@ -2648,13 +2740,37 @@ function TabRiwayat({ dbState, currentUser, deviceId, updateDatabase, showToast 
 // ============================================================================
 // TAB 3: REKAP BULANAN UNTUK GURU BK & EKSPOR EXCEL 3 LEMBAR (SHEETJS)
 // ============================================================================
-function TabRekap({ dbState, currentUser, xlsxReady, showToast }) {
+function TabRekap({ dbState, currentUser, xlsxReady, showToast, loadSessionsRange }) {
   const [selectedMonth, setSelectedMonth] = useState(() => getCurrentMonthWIB()); // YYYY-MM
   const [selectedClassId, setSelectedClassId] = useState('ALL');
   const [selectedCategory, setSelectedCategory] = useState('ALL');
 
   const canDownloadExcel =
     currentUser.role !== 'Kepala Sekolah / Viewer' || dbState.appSettings.viewerCanDownload;
+
+  // Bulan yang berada di luar jendela otomatis dimuat dari cloud saat dipilih
+  const [loadingMonth, setLoadingMonth] = useState(false);
+  useEffect(() => {
+    const [yr, mo] = selectedMonth.split('-').map(Number);
+    const monthStart = `${selectedMonth}-01`;
+    const monthEnd = `${selectedMonth}-${String(new Date(yr, mo, 0).getDate()).padStart(2, '0')}`;
+    const windowStart = getWindowStartISO();
+    if (monthStart >= windowStart) return; // seluruh bulan sudah dalam jendela
+    const fetchEnd = monthEnd >= windowStart ? shiftISODate(windowStart, -1) : monthEnd;
+    let cancelled = false;
+    setLoadingMonth(true);
+    loadSessionsRange(monthStart, fetchEnd).then((result) => {
+      if (cancelled) return;
+      setLoadingMonth(false);
+      if (!result.ok) {
+        showToast('Gagal memuat data bulan ini. Periksa koneksi lalu pilih bulan kembali.', 'error');
+      }
+    });
+    return () => {
+      cancelled = true;
+      setLoadingMonth(false);
+    };
+  }, [selectedMonth]);
 
   // Filter sesi sesuai bulan, kelas, dan kategori keperluan
   const filteredSessions = useMemo(() => {
@@ -2999,7 +3115,7 @@ function TabRekap({ dbState, currentUser, xlsxReady, showToast }) {
             <button
               type="button"
               onClick={handleExportExcel3Sheets}
-              disabled={!canDownloadExcel}
+              disabled={!canDownloadExcel || loadingMonth}
               className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-400 text-white text-xs font-bold shadow-sm transition"
             >
               <Download className="w-4 h-4" />
@@ -3065,6 +3181,7 @@ function TabRekap({ dbState, currentUser, xlsxReady, showToast }) {
         <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 dark:text-slate-300 bg-blue-50/70 dark:bg-slate-800/80 px-4 py-2.5 rounded-xl">
           <span>
             Periode: <strong>{formatBulanTahunIndonesia(selectedMonth)}</strong>
+            {loadingMonth && <em className="ml-2 text-amber-700 dark:text-amber-300">Memuat data bulan ini...</em>}
           </span>
           <span>&bull;</span>
           <span>
@@ -3150,7 +3267,10 @@ function TabRekap({ dbState, currentUser, xlsxReady, showToast }) {
 // ============================================================================
 // TAB 4: PENGATURAN (KHUSUS ADMIN)
 // ============================================================================
-function TabPengaturan({ dbState, currentUser, deviceId, xlsxReady, updateDatabase, showToast }) {
+function TabPengaturan({ dbState, currentUser, deviceId, xlsxReady, updateDatabase, showToast, loadSessionsRange }) {
+  // Referensi ke state terbaru (dipakai setelah memuat riwayat lama untuk cadangan lengkap)
+  const dbStateRef = useRef(dbState);
+  dbStateRef.current = dbState;
   const [subTab, setSubTab] = useState('guru'); // 'guru' | 'kelas' | 'login' | 'google' | 'kebijakan' | 'audit'
 
   // --- SUB-TAB 1: GURU PENGABSEN ---
@@ -3401,6 +3521,12 @@ function TabPengaturan({ dbState, currentUser, deviceId, xlsxReady, updateDataba
   const [newStudentName, setNewStudentName] = useState('');
   const [newStudentNis, setNewStudentNis] = useState('');
   const [newStudentGender, setNewStudentGender] = useState('L');
+  const [confirmArchiveAll, setConfirmArchiveAll] = useState(false);
+
+  // Batalkan konfirmasi "Arsipkan Semua" bila kelas yang dikelola berganti
+  useEffect(() => {
+    setConfirmArchiveAll(false);
+  }, [manageClassId]);
 
   const handleAddClass = (e) => {
     e.preventDefault();
@@ -3429,6 +3555,39 @@ function TabPengaturan({ dbState, currentUser, deviceId, xlsxReady, updateDataba
     setNewClassName('');
     setNewClassWali('');
     showToast(`Kelas ${cls.name} berhasil ditambahkan.`, 'success');
+  };
+
+  // Arsipkan seluruh siswa aktif pada kelas yang sedang dikelola (soft delete, riwayat absen tetap utuh)
+  const handleArchiveAllStudentsInClass = () => {
+    if (!manageClassId) {
+      showToast('Pilih kelas terlebih dahulu.', 'error');
+      setConfirmArchiveAll(false);
+      return;
+    }
+    const clsName = dbState.classes.find((c) => c.id === manageClassId)?.name || '-';
+    const activeCount = dbState.students.filter((s) => s.classId === manageClassId && s.active).length;
+    if (activeCount === 0) {
+      showToast('Tidak ada siswa aktif di kelas ini.', 'error');
+      setConfirmArchiveAll(false);
+      return;
+    }
+    updateDatabase(
+      (prev) => ({
+        ...prev,
+        students: prev.students.map((s) =>
+          s.classId === manageClassId && s.active ? { ...s, active: false } : s
+        )
+      }),
+      {
+        actor: currentUser.name,
+        role: currentUser.role,
+        action: 'ARSIP_SISWA_MASSAL',
+        target: clsName,
+        details: `Mengarsipkan ${activeCount} siswa aktif kelas ${clsName}.`
+      }
+    );
+    setConfirmArchiveAll(false);
+    showToast(`${activeCount} siswa kelas ${clsName} diarsipkan.`, 'success');
   };
 
   const handleAddStudent = (e) => {
@@ -3688,8 +3847,16 @@ function TabPengaturan({ dbState, currentUser, deviceId, xlsxReady, updateDataba
     showToast('Konfigurasi & kebijakan aplikasi tersimpan.', 'success');
   };
 
-  const handleExportBackupJSON = () => {
-    const blob = new Blob([JSON.stringify(dbState, null, 2)], { type: 'application/json' });
+  const handleExportBackupJSON = async () => {
+    // Cadangan harus memuat SELURUH riwayat, jadi sesi lama diambil dari cloud lebih dulu
+    showToast('Menyiapkan cadangan lengkap (memuat seluruh riwayat)...', 'success');
+    const loaded = await loadSessionsRange('2000-01-01', shiftISODate(getWindowStartISO(), -1));
+    if (!loaded.ok) {
+      showToast('Gagal memuat seluruh riwayat dari cloud. Cadangan dibatalkan agar file tidak lengkap.', 'error');
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 80)); // beri waktu React memperbarui state
+    const blob = new Blob([JSON.stringify(dbStateRef.current, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -4027,6 +4194,39 @@ function TabPengaturan({ dbState, currentUser, deviceId, xlsxReady, updateDataba
                     className="hidden"
                   />
                 </label>
+                {confirmArchiveAll ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleArchiveAllStudentsInClass}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold"
+                    >
+                      Ya, arsipkan{' '}
+                      {dbState.students.filter((s) => s.classId === manageClassId && s.active).length} siswa
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmArchiveAll(false)}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-xs font-bold"
+                    >
+                      Batal
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!manageClassId) {
+                        showToast('Pilih kelas terlebih dahulu.', 'error');
+                        return;
+                      }
+                      setConfirmArchiveAll(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-red-50 hover:bg-red-100 text-red-600 dark:bg-red-950/60 dark:text-red-300 text-xs font-bold"
+                  >
+                    Arsipkan Semua
+                  </button>
+                )}
               </div>
             </div>
 
@@ -4476,6 +4676,40 @@ export default function App() {
   const [dbState, setDbState] = useState(() => loadInitialPersistentDatabase());
   const [fbUser, setFbUser] = useState(null);
   const [cloudSynced, setCloudSynced] = useState(false);
+  const loadedRangesRef = useRef(new Set());
+
+  // Muat sesi lama dari cloud untuk rentang tanggal tertentu (hanya saat diminta pengguna).
+  // Hasilnya hanya disimpan di memori, tidak ditulis ulang ke cloud maupun penyimpanan lokal.
+  const loadSessionsRange = useCallback(async (startISO, endISO) => {
+    if (!isFirebaseEnabled || !db) return { ok: true, count: 0 };
+    if (startISO > endISO) return { ok: true, count: 0 };
+    const key = `${startISO}|${endISO}`;
+    if (loadedRangesRef.current.has(key)) return { ok: true, count: 0 };
+    try {
+      const colRef = collection(db, 'artifacts', appId, 'public', 'data', 'siabsen_sessions');
+      const snap = await getDocs(
+        query(colRef, where('date', '>=', startISO), where('date', '<=', endISO))
+      );
+      const found = [];
+      snap.forEach((d) => {
+        const data = d.data();
+        if (data && data.id) found.push(data);
+      });
+      setDbState((prev) => {
+        const map = new Map(prev.sessions.map((s) => [s.id, s]));
+        found.forEach((s) => {
+          const existing = map.get(s.id);
+          if (!existing || (s.updatedAt || '') >= (existing.updatedAt || '')) map.set(s.id, s);
+        });
+        return { ...prev, sessions: Array.from(map.values()) };
+      });
+      loadedRangesRef.current.add(key);
+      return { ok: true, count: found.length };
+    } catch (err) {
+      console.warn('Gagal memuat sesi lama:', err);
+      return { ok: false, count: 0 };
+    }
+  }, []);
 
   // State Tema Gelap / Terang
   const [darkMode, setDarkMode] = useState(() => {
@@ -4585,7 +4819,7 @@ export default function App() {
               sessions: prev.sessions
             });
             try {
-              localStorage.setItem(LOCAL_DB_KEY, JSON.stringify(merged));
+              localStorage.setItem(LOCAL_DB_KEY, JSON.stringify(pruneSessionsForLocal(merged)));
             } catch {}
             return merged;
           });
@@ -4601,19 +4835,30 @@ export default function App() {
       }
     );
 
+    // Hanya dengarkan sesi dalam jendela terbaru (hemat kuota baca & ringan di perangkat)
+    const sessionsWindowQuery = query(sessionsColRef, where('date', '>=', getWindowStartISO()));
     const unsubSessions = onSnapshot(
-      sessionsColRef,
+      sessionsWindowQuery,
       async (querySnap) => {
         if (querySnap.empty) {
+          // Jendela kosong (mis. masa libur) belum berarti koleksi kosong.
+          // Migrasi data lokal ke cloud hanya dilakukan bila SELURUH koleksi masih kosong.
           if (isLocalHydrated) {
-            const localSnap = loadInitialPersistentDatabase();
-            if (localSnap.sessions.length > 0) {
-              const batch = writeBatch(db);
-              localSnap.sessions.forEach((ses) => {
-                const sRef = doc(db, 'artifacts', appId, 'public', 'data', 'siabsen_sessions', ses.id);
-                batch.set(sRef, ses, { merge: true });
-              });
-              await batch.commit();
+            try {
+              const probe = await getDocs(query(sessionsColRef, limit(1)));
+              if (probe.empty) {
+                const localSnap = loadInitialPersistentDatabase();
+                if (localSnap.sessions.length > 0) {
+                  const batch = writeBatch(db);
+                  localSnap.sessions.slice(0, 450).forEach((ses) => {
+                    const sRef = doc(db, 'artifacts', appId, 'public', 'data', 'siabsen_sessions', ses.id);
+                    batch.set(sRef, ses, { merge: true });
+                  });
+                  await batch.commit();
+                }
+              }
+            } catch (err) {
+              console.warn('Migrasi sesi lokal ke cloud dilewati:', err);
             }
           }
           return;
@@ -4640,7 +4885,7 @@ export default function App() {
           const mergedSessions = Array.from(combinedMap.values());
           const next = { ...prev, sessions: mergedSessions };
           try {
-            localStorage.setItem(LOCAL_DB_KEY, JSON.stringify(next));
+            localStorage.setItem(LOCAL_DB_KEY, JSON.stringify(pruneSessionsForLocal(next)));
           } catch {}
           return next;
         });
@@ -4698,7 +4943,7 @@ export default function App() {
       }
 
       try {
-        localStorage.setItem(LOCAL_DB_KEY, JSON.stringify(nextState));
+        localStorage.setItem(LOCAL_DB_KEY, JSON.stringify(pruneSessionsForLocal(nextState)));
       } catch {
         // Abaikan quota error
       }
@@ -4951,6 +5196,7 @@ export default function App() {
               deviceId={deviceId}
               updateDatabase={updateDatabase}
               showToast={showToast}
+              loadSessionsRange={loadSessionsRange}
             />
           )}
           {activeTab === 'rekap' && (
@@ -4959,6 +5205,7 @@ export default function App() {
               currentUser={currentUser}
               xlsxReady={xlsxReady}
               showToast={showToast}
+              loadSessionsRange={loadSessionsRange}
             />
           )}
           {activeTab === 'pengaturan' && currentUser.role === 'Admin' && (
@@ -4969,6 +5216,7 @@ export default function App() {
               xlsxReady={xlsxReady}
               updateDatabase={updateDatabase}
               showToast={showToast}
+              loadSessionsRange={loadSessionsRange}
             />
           )}
         </main>
