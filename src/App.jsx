@@ -443,37 +443,7 @@ function createInitialSeedData() {
       'PJOK',
       'Informatika'
     ],
-    sessions: [
-      {
-        id: 'ses-demo-1',
-        date: today,
-        classId: 'ALL',
-        classNameSnapshot: 'Semua Kelas SMA',
-        teacherId: 't-2',
-        teacherNameSnapshot: 'Siti Aminah, S.Pd.',
-        category: 'Absen pagi afirmasi',
-        detail: '',
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        createdByRole: 'Guru Pengabsen',
-        createdByEmail: '',
-        deviceId: 'DEV-SEED01',
-        records: [
-          { studentId: 's-1', studentNameSnapshot: 'Aditya Pratama Putra', classId: 'c-x1', classNameSnapshot: 'X-1', status: 'H', note: '' },
-          { studentId: 's-2', studentNameSnapshot: 'Aisyah Putri Ramadhani', classId: 'c-x1', classNameSnapshot: 'X-1', status: 'H', note: '' },
-          { studentId: 's-3', studentNameSnapshot: 'Bagas Saputra Wijaya', classId: 'c-x1', classNameSnapshot: 'X-1', status: 'S', note: 'Demam (surat dokter)' },
-          { studentId: 's-4', studentNameSnapshot: 'Citra Ayu Lestari', classId: 'c-x1', classNameSnapshot: 'X-1', status: 'H', note: '' },
-          { studentId: 's-5', studentNameSnapshot: 'Dimas Arya Nugroho', classId: 'c-x1', classNameSnapshot: 'X-1', status: 'H', note: '' },
-          { studentId: 's-6', studentNameSnapshot: 'Eka Safitri', classId: 'c-xi1', classNameSnapshot: 'XI-1', status: 'H', note: '' },
-          { studentId: 's-7', studentNameSnapshot: 'Fajar Ramadhan', classId: 'c-xi1', classNameSnapshot: 'XI-1', status: 'I', note: 'Acara keluarga' },
-          { studentId: 's-8', studentNameSnapshot: 'Gita Cahya Pertiwi', classId: 'c-xi1', classNameSnapshot: 'XI-1', status: 'H', note: '' },
-          { studentId: 's-9', studentNameSnapshot: 'Hendra Kurniawan', classId: 'c-xi1', classNameSnapshot: 'XI-1', status: 'H', note: '' },
-          { studentId: 's-10', studentNameSnapshot: 'Indah Permata Sari', classId: 'c-xii1', classNameSnapshot: 'XII-1', status: 'H', note: '' },
-          { studentId: 's-11', studentNameSnapshot: 'Joko Susilo', classId: 'c-xii1', classNameSnapshot: 'XII-1', status: 'H', note: '' },
-          { studentId: 's-12', studentNameSnapshot: 'Kartika Dewi', classId: 'c-xii1', classNameSnapshot: 'XII-1', status: 'H', note: '' }
-        ]
-      }
-    ],
+    sessions: [],
     auditLogs: [
       {
         id: 'log-init',
@@ -511,7 +481,10 @@ function mergeWithSchemaDefaults(raw) {
     subjectSuggestions: Array.isArray(raw.subjectSuggestions)
       ? raw.subjectSuggestions
       : seed.subjectSuggestions,
-    sessions: Array.isArray(raw.sessions) ? raw.sessions : seed.sessions,
+    // Buang sesi contoh bawaan versi lama yang masih tersimpan di perangkat
+    sessions: Array.isArray(raw.sessions)
+      ? raw.sessions.filter((ses) => ses.id !== 'ses-demo-1')
+      : seed.sessions,
     auditLogs: Array.isArray(raw.auditLogs) ? raw.auditLogs : seed.auditLogs
   };
 }
