@@ -47,7 +47,8 @@ import {
   signInWithCustomToken,
   onAuthStateChanged,
   GoogleAuthProvider,
-  signInWithPopup
+  signInWithPopup,
+  signOut
 } from 'firebase/auth';
 import {
   getFirestore,
@@ -352,8 +353,8 @@ function getOrCreateDeviceId() {
 // ============================================================================
 // DATA AWAL (SEED) & PENGGABUNGAN SKEMA AMAN ANTI-RESET
 // ============================================================================
-const DEFAULT_PASSWORD_HASH_CERDASBERSAMA =
-  '97626348657f99e840c507639a8c90f67920445c445d4a62666e5669a319327a';
+const DEFAULT_SHARED_PASSWORD_HASH =
+  'a17fd9f70e996a86e7310c5c0c94c459acca3525c67cd40fd5ad40b3f0204eec';
 
 function createInitialSeedData() {
   const today = getTodayWIB();
@@ -370,7 +371,7 @@ function createInitialSeedData() {
     },
     sharedLoginSettings: {
       username: 'gurusma',
-      passwordHash: DEFAULT_PASSWORD_HASH_CERDASBERSAMA,
+      passwordHash: DEFAULT_SHARED_PASSWORD_HASH,
       isActive: true,
       sessionVersion: 1,
       lastPasswordChangedAt: new Date().toISOString()
@@ -592,9 +593,11 @@ function LoginScreen({
   const [loginMode, setLoginMode] = useState('shared'); // 'shared' | 'google'
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [googleEmailInput, setGoogleEmailInput] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [loading, setLoading] = useState(false);
+  const [adminEmail, setAdminEmail] = useState(
+    () => localStorage.getItem('siabsen_last_admin_email') || ''
+  );
 
   // Rate limiting state di localStorage
   const [lockUntil, setLockUntil] = useState(() => {
@@ -682,8 +685,8 @@ function LoginScreen({
     }
   };
 
-  // Jalur 2: Login Google (OAuth Firebase / Simulasi Email Terdaftar)
-  const verifyAndLoginGoogleEmail = (email, displayName = '') => {
+  // Jalur 2: Admin/BK/Kepsek (hanya email terdaftar)
+  const verifyAndLoginGoogleEmail = (email, displayName = '', loginType = 'google') => {
     const cleanEmail = email.trim().toLowerCase();
     const matchedUser = dbState.appUsers.find(
       (u) => u.email.toLowerCase() === cleanEmail && u.active
@@ -691,20 +694,20 @@ function LoginScreen({
 
     if (!matchedUser) {
       setErrorMsg(
-        `Akun Google "${email}" tidak terdaftar atau dinonaktifkan. Hubungi Admin SIABSEN SMA untuk mendapatkan akses.`
+        `Email ${email} tidak terdaftar atau dinonaktifkan. Jika perangkat ini baru, tunggu beberapa detik lalu coba lagi.`
       );
       onAuditLog({
         actor: email,
         role: 'Tidak Terdaftar',
         action: 'LOGIN_GOOGLE_DITOLAK',
         target: email,
-        details: 'Percobaan masuk dengan akun Google yang tidak diizinkan.'
+        details: 'Percobaan masuk dengan email yang tidak diizinkan.'
       });
       return;
     }
 
     const sessionObj = {
-      loginType: 'google',
+      loginType,
       email: matchedUser.email,
       name: matchedUser.name || displayName || matchedUser.email,
       role: matchedUser.role,
@@ -718,24 +721,42 @@ function LoginScreen({
       target: sessionObj.email,
       details: `Masuk sebagai ${sessionObj.role} dari perangkat ${deviceId}.`
     });
+    localStorage.setItem('siabsen_last_admin_email', matchedUser.email);
     onLoginSuccess(sessionObj);
+  };
+
+  const handleEmailLogin = (e) => {
+    e.preventDefault();
+    setErrorMsg('');
+    if (!adminEmail.trim()) {
+      setErrorMsg('Masukkan email yang terdaftar.');
+      return;
+    }
+    verifyAndLoginGoogleEmail(adminEmail, '', 'email');
   };
 
   const handleGoogleOAuth = async () => {
     setErrorMsg('');
     if (!isFirebaseEnabled || !auth) {
-      setErrorMsg('Gunakan tombol simulasi akun terdaftar di bawah atau masukkan email Google yang diizinkan Admin.');
+      setErrorMsg('Login Google belum tersedia karena aplikasi tidak tersambung ke Firebase.');
       return;
     }
     setLoading(true);
     try {
       const provider = new GoogleAuthProvider();
-      const result = await signInWithPopup(auth, provider);
-      if (result.user && result.user.email) {
-        verifyAndLoginGoogleEmail(result.user.email, result.user.displayName);
+      provider.setCustomParameters({ prompt: 'select_account' });
+      const { user } = await signInWithPopup(auth, provider);
+      const allowed =
+        user.emailVerified &&
+        dbState.appUsers.some((u) => u.active && u.email.toLowerCase() === user.email?.toLowerCase());
+      verifyAndLoginGoogleEmail(user.email || '', user.displayName);
+      if (!allowed) {
+        await signOut(auth);
+        await signInAnonymously(auth);
       }
     } catch (err) {
-      setErrorMsg('Autentikasi popup Google dibatalkan atau tidak tersedia di lingkungan pratinjau. Gunakan tombol simulasi peran di bawah.');
+      console.warn('Login Google gagal:', err);
+      setErrorMsg(`Login Google gagal (${err.code || 'tidak diketahui'}).`);
     } finally {
       setLoading(false);
     }
@@ -856,30 +877,6 @@ function LoginScreen({
                     : 'Masuk sebagai Guru Pengabsen'}
                 </button>
 
-                {/* Tombol Bantu Mode Pengujian / Pengembangan */}
-                <div className="pt-3 border-t border-slate-200 dark:border-slate-800">
-                  <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-semibold text-amber-900 dark:text-amber-300">
-                        Mode Pengembangan / Uji Coba:
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setUsername(dbState.sharedLoginSettings.username);
-                          setPassword('cerdasbersama');
-                          showToast('Kredensial contoh diisi. Klik tombol Masuk.', 'info');
-                        }}
-                        className="text-xs font-bold px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 transition"
-                      >
-                        Isi Contoh Akun Guru
-                      </button>
-                    </div>
-                    <p className="text-[10px] text-amber-800/90 dark:text-amber-400/90 mt-1.5 leading-relaxed">
-                      Catatan keamanan: Kredensial awal hanya untuk pengujian dan wajib diganti Admin di Tab Pengaturan sebelum operasional sekolah.
-                    </p>
-                  </div>
-                </div>
               </form>
             ) : (
               <div className="space-y-4">
@@ -887,6 +884,23 @@ function LoginScreen({
                   Jalur khusus untuk <strong>Admin</strong>, <strong>Guru Bimbingan Konseling (BK)</strong>, dan{' '}
                   <strong>Kepala Sekolah / Viewer</strong> yang emailnya telah didaftarkan Admin.
                 </p>
+
+                <form onSubmit={handleEmailLogin} className="space-y-3">
+                  <input
+                    type="email"
+                    value={adminEmail}
+                    onChange={(e) => setAdminEmail(e.target.value)}
+                    placeholder="Ketik email terdaftar"
+                    autoComplete="email"
+                    className="w-full px-4 py-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-sm focus:ring-2 focus:ring-blue-600 outline-none"
+                  />
+                  <button
+                    type="submit"
+                    className="w-full py-3.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-sm shadow-lg transition"
+                  >
+                    Masuk
+                  </button>
+                </form>
 
                 <button
                   type="button"
@@ -898,60 +912,6 @@ function LoginScreen({
                   Masuk dengan Akun Google
                 </button>
 
-                <div className="relative flex py-1 items-center">
-                  <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
-                  <span className="flex-shrink mx-3 text-[11px] font-semibold text-slate-400 uppercase">
-                    Atau Simulasi Peran Terdaftar
-                  </span>
-                  <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
-                </div>
-
-                {/* Input Email Google Terdaftar */}
-                <div className="flex gap-2">
-                  <input
-                    type="email"
-                    value={googleEmailInput}
-                    onChange={(e) => setGoogleEmailInput(e.target.value)}
-                    placeholder="email@sekolahrakyat-smg.sch.id"
-                    className="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-xs focus:ring-2 focus:ring-blue-600 outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => verifyAndLoginGoogleEmail(googleEmailInput)}
-                    className="px-4 py-2.5 rounded-xl bg-[#0F294A] hover:bg-blue-900 text-white text-xs font-bold transition"
-                  >
-                    Masuk
-                  </button>
-                </div>
-
-                {/* Tombol Cepat Simulasi 3 Peran Khusus */}
-                <div className="p-3 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 space-y-2">
-                  <span className="block text-[11px] font-bold text-slate-600 dark:text-slate-300">
-                    Uji Cepat Peran Khusus (Mode Pengembangan):
-                  </span>
-                  <div className="grid grid-cols-1 gap-1.5">
-                    {dbState.appUsers
-                      .filter((u) => u.active)
-                      .map((u) => (
-                        <button
-                          key={u.id}
-                          type="button"
-                          onClick={() => verifyAndLoginGoogleEmail(u.email, u.name)}
-                          className="flex items-center justify-between px-3 py-2 rounded-lg bg-white dark:bg-slate-900 hover:bg-blue-50 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-left transition"
-                        >
-                          <div className="min-w-0">
-                            <div className="text-xs font-bold text-slate-800 dark:text-slate-100 truncate">
-                              {u.name}
-                            </div>
-                            <div className="text-[10px] text-slate-500 truncate">{u.email}</div>
-                          </div>
-                          <span className="ml-2 px-2 py-0.5 rounded text-[10px] font-bold bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200 shrink-0">
-                            {u.role}
-                          </span>
-                        </button>
-                      ))}
-                  </div>
-                </div>
               </div>
             )}
           </div>
@@ -4783,9 +4743,10 @@ export default function App() {
     if (!isFirebaseEnabled || !auth) return;
     const initAuth = async () => {
       try {
+        await auth.authStateReady();
         if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
           await signInWithCustomToken(auth, __initial_auth_token);
-        } else {
+        } else if (!auth.currentUser) {
           await signInAnonymously(auth);
         }
       } catch (err) {
@@ -4924,6 +4885,39 @@ export default function App() {
     }
   }, [dbState.sharedLoginSettings, currentUser]);
 
+  // Sesi Admin/BK/Kepsek hanya sah bila browser ini benar-benar masuk dengan akun Google terdaftar
+  useEffect(() => {
+    if (!currentUser || currentUser.loginType === 'shared') return;
+    if (currentUser.loginType === 'email') {
+      // Login email: sah selama email masih terdaftar, aktif, dan perannya sama
+      const stillListed = dbState.appUsers.some(
+        (u) =>
+          u.active &&
+          u.email.toLowerCase() === currentUser.email?.toLowerCase() &&
+          u.role === currentUser.role
+      );
+      if (!stillListed) {
+        setCurrentUser(null);
+        localStorage.removeItem('siabsen_current_session');
+      }
+      return;
+    }
+    if (isFirebaseEnabled && !fbUser) return; // status login belum selesai dimuat
+    const google = auth?.currentUser;
+    const email = currentUser.email?.toLowerCase();
+    const valid =
+      google &&
+      google.emailVerified &&
+      google.email?.toLowerCase() === email &&
+      dbState.appUsers.some(
+        (u) => u.active && u.email.toLowerCase() === email && u.role === currentUser.role
+      );
+    if (!valid) {
+      setCurrentUser(null);
+      localStorage.removeItem('siabsen_current_session');
+    }
+  }, [currentUser, fbUser, dbState.appUsers]);
+
   // Pastikan tab aktif sesuai hak akses peran
   useEffect(() => {
     if (!currentUser) return;
@@ -5026,6 +5020,11 @@ export default function App() {
       });
     }
     setCurrentUser(null);
+    if (auth?.currentUser && !auth.currentUser.isAnonymous) {
+      signOut(auth)
+        .then(() => signInAnonymously(auth))
+        .catch((e) => console.warn('Gagal keluar dari akun Google:', e));
+    }
     localStorage.removeItem('siabsen_current_session');
   };
 
